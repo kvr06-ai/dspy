@@ -887,6 +887,44 @@ def test_json_adapter_toolcalls_no_native_function_calling():
         assert call_kwargs["response_format"] == {"type": "json_object"}
 
 
+def test_json_adapter_native_reasoning():
+    class MySignature(dspy.Signature):
+        question: str = dspy.InputField()
+        reasoning: dspy.Reasoning = dspy.OutputField()
+        answer: str = dspy.OutputField()
+
+    adapter = dspy.JSONAdapter()
+
+    with mock.patch("litellm.completion") as mock_completion:
+        mock_completion.return_value = ModelResponse(
+            choices=[
+                Choices(
+                    message=Message(
+                        content="{'answer': 'Paris'}",
+                        reasoning_content="Step-by-step thinking about the capital of France",
+                    ),
+                )
+            ],
+            model="anthropic/claude-3-7-sonnet-20250219",
+        )
+        modified_signature = adapter._call_preprocess(
+            dspy.LM(model="anthropic/claude-3-7-sonnet-20250219", reasoning_effort="low", cache=False),
+            {},
+            MySignature,
+            {"question": "What is the capital of France?"},
+        )
+        assert "reasoning" not in modified_signature.output_fields
+
+        result = adapter(
+            dspy.LM(model="anthropic/claude-3-7-sonnet-20250219", reasoning_effort="low", cache=False),
+            {},
+            MySignature,
+            [],
+            {"question": "What is the capital of France?"},
+        )
+        assert result[0]["reasoning"] == dspy.Reasoning(content="Step-by-step thinking about the capital of France")
+
+
 def test_json_adapter_with_responses_api():
     class TestSignature(dspy.Signature):
         question: str = dspy.InputField()
@@ -940,5 +978,41 @@ def test_json_adapter_with_responses_api():
     call_kwargs = mock_responses.call_args.kwargs
     assert "response_format" not in call_kwargs
     assert "text" in call_kwargs
-    assert isinstance(call_kwargs["text"]["format"], type)
-    assert issubclass(call_kwargs["text"]["format"], pydantic.BaseModel)
+
+    assert isinstance(call_kwargs["text"]["format"], dict)
+    assert isinstance(call_kwargs["text"]["format"]["name"], str)
+    assert call_kwargs["text"]["format"]["type"] == "json_schema"
+    assert isinstance(call_kwargs["text"]["format"]["schema"], dict)
+
+
+def test_format_system_message():
+    class MySignature(dspy.Signature):
+        """Answer the question with multiple answers and scores"""
+
+        question: str = dspy.InputField()
+        answers: list[str] = dspy.OutputField()
+        scores: list[float] = dspy.OutputField()
+
+    adapter = dspy.JSONAdapter()
+    system_message = adapter.format_system_message(MySignature)
+    expected_system_message = """Your input fields are:
+1. `question` (str):
+Your output fields are:
+1. `answers` (list[str]): 
+2. `scores` (list[float]):
+All interactions will be structured in the following way, with the appropriate values filled in.
+
+Inputs will have the following structure:
+
+[[ ## question ## ]]
+{question}
+
+Outputs will be a JSON object with the following fields.
+
+{
+  "answers": "{answers}        # note: the value you produce must adhere to the JSON schema: {\\"type\\": \\"array\\", \\"items\\": {\\"type\\": \\"string\\"}}",
+  "scores": "{scores}        # note: the value you produce must adhere to the JSON schema: {\\"type\\": \\"array\\", \\"items\\": {\\"type\\": \\"number\\"}}"
+}
+In adhering to this structure, your objective is: 
+        Answer the question with multiple answers and scores"""
+    assert system_message == expected_system_message

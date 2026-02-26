@@ -21,7 +21,7 @@ class ReAct(Module):
         self,
         signature: type["Signature"],
         tools: list[Callable],
-        max_iters: int = 10,
+        max_iters: int = 20,
         parallel_tool_calls: bool = False,
     ):
         """
@@ -342,6 +342,7 @@ class ReAct(Module):
             except ContextWindowExceededError:
                 logger.warning("Trajectory exceeded the context window, truncating the oldest tool call information.")
                 trajectory = self.truncate_trajectory(trajectory)
+        raise ValueError("The context window was exceeded even after 3 attempts to truncate the trajectory.")
 
     async def _async_call_with_potential_trajectory_truncation(self, module, trajectory, **input_args):
         for _ in range(3):
@@ -353,6 +354,7 @@ class ReAct(Module):
             except ContextWindowExceededError:
                 logger.warning("Trajectory exceeded the context window, truncating the oldest tool call information.")
                 trajectory = self.truncate_trajectory(trajectory)
+        raise ValueError("The context window was exceeded even after 3 attempts to truncate the trajectory.")
 
     def truncate_trajectory(self, trajectory):
         """Truncates the trajectory so that it fits in the context window.
