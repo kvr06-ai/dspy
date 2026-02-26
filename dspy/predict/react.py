@@ -78,10 +78,10 @@ class ReAct(Module):
                 [
                     f"You are an Agent. In each episode, you will be given the fields {inputs} as input. And you can see your past trajectory so far.",
                     f"Your goal is to use one of the supplied tools to collect any necessary information for producing {outputs}.\n",
-                    "To do this, you will interleave next_thought and next_tool_calls in each turn, and also when finishing the task.",
+                    "To do this, you will interleave next_thought and next_tool_name in each turn, and also when finishing the task.",
                     "After each tool call, you receive a resulting observation, which gets appended to your trajectory.\n",
                     "When writing next_thought, you may reason about the current situation and plan for future steps.",
-                    "When selecting next_tool_calls, each tool must be one of:\n",
+                    "When selecting next_tool_name, the value must be one of:\n",
                 ]
             )
 
@@ -132,6 +132,24 @@ class ReAct(Module):
         trajectory_signature = dspy.Signature(f"{', '.join(trajectory.keys())} -> x")
         return adapter.format_user_message_content(trajectory_signature, trajectory)
 
+    def _split_finish_tools(self, tool_calls: list) -> tuple[list, list]:
+        """Split tool calls into non-finish and finish calls.
+
+        Returns:
+            Tuple of (non_finish_calls, finish_calls)
+        """
+        non_finish = [tc for tc in tool_calls if tc.name != "finish"]
+        finish_calls = [tc for tc in tool_calls if tc.name == "finish"]
+        return non_finish, finish_calls
+
+    def _store_parallel_trajectory(self, trajectory: dict, idx: int, tool_calls: list, observations: list):
+        """Store tool calls and observations in the trajectory for a parallel step."""
+        trajectory[f"tool_calls_{idx}"] = [{"name": tc.name, "args": tc.args} for tc in tool_calls]
+        trajectory[f"observations_{idx}"] = [
+            {"tool": tc.name, "result": obs}
+            for tc, obs in zip(tool_calls, observations, strict=True)
+        ]
+
     def forward(self, **input_args):
         trajectory = {}
         max_iters = input_args.pop("max_iters", self.max_iters)
@@ -146,41 +164,21 @@ class ReAct(Module):
 
             # Handle different signature formats based on parallel_tool_calls
             if self.parallel_tool_calls:
-                # Get list of ToolCall objects from ToolCalls
                 tool_calls = pred.next_tool_calls.tool_calls
+                non_finish, finish_calls = self._split_finish_tools(tool_calls)
 
-                # Store tool calls as dicts for trajectory (for serialization/logging)
-                trajectory[f"tool_calls_{idx}"] = [{"name": tc.name, "args": tc.args} for tc in tool_calls]
-
-                # Check if "finish" is in the tool calls (should be the only tool call)
-                finish_calls = [tc for tc in tool_calls if tc.name == "finish"]
                 if finish_calls:
-                    if len(tool_calls) > 1:
-                        logger.warning("finish tool called alongside other tools - only finish will be executed")
-                        tool_calls = finish_calls
-                    # Execute only finish and break
-                    observations = self._execute_tools_parallel(tool_calls)
-                    formatted_observations = []
-                    for tool_call, observation in zip(tool_calls, observations, strict=True):
-                        formatted_observations.append({
-                            "tool": tool_call.name,
-                            "result": observation
-                        })
-                    trajectory[f"observations_{idx}"] = formatted_observations
+                    # Run non-finish tools first, then finish
+                    pre_obs = self._execute_tools_parallel(non_finish) if non_finish else []
+                    finish_obs = self._execute_tools_parallel(finish_calls)
+                    all_calls = non_finish + finish_calls
+                    all_obs = pre_obs + finish_obs
+                    self._store_parallel_trajectory(trajectory, idx, all_calls, all_obs)
                     break
 
                 # Execute tools in parallel
                 observations = self._execute_tools_parallel(tool_calls)
-
-                # Store observations as a structured format that includes tool names
-                # This makes it easier for the LLM to understand which observation corresponds to which tool
-                formatted_observations = []
-                for tool_call, observation in zip(tool_calls, observations, strict=True):
-                    formatted_observations.append({
-                        "tool": tool_call.name,
-                        "result": observation
-                    })
-                trajectory[f"observations_{idx}"] = formatted_observations
+                self._store_parallel_trajectory(trajectory, idx, tool_calls, observations)
             else:
                 # Sequential mode: use original signature format
                 trajectory[f"tool_name_{idx}"] = pred.next_tool_name
@@ -219,41 +217,21 @@ class ReAct(Module):
 
             # Handle different signature formats based on parallel_tool_calls
             if self.parallel_tool_calls:
-                # Get list of ToolCall objects from ToolCalls
                 tool_calls = pred.next_tool_calls.tool_calls
+                non_finish, finish_calls = self._split_finish_tools(tool_calls)
 
-                # Store tool calls as dicts for trajectory (for serialization/logging)
-                trajectory[f"tool_calls_{idx}"] = [{"name": tc.name, "args": tc.args} for tc in tool_calls]
-
-                # Check if "finish" is in the tool calls (should be the only tool call)
-                finish_calls = [tc for tc in tool_calls if tc.name == "finish"]
                 if finish_calls:
-                    if len(tool_calls) > 1:
-                        logger.warning("finish tool called alongside other tools - only finish will be executed")
-                        tool_calls = finish_calls
-                    # Execute only finish and break
-                    observations = await self._execute_tools_parallel_async(tool_calls)
-                    formatted_observations = []
-                    for tool_call, observation in zip(tool_calls, observations, strict=True):
-                        formatted_observations.append({
-                            "tool": tool_call.name,
-                            "result": observation
-                        })
-                    trajectory[f"observations_{idx}"] = formatted_observations
+                    # Run non-finish tools first, then finish
+                    pre_obs = await self._execute_tools_parallel_async(non_finish) if non_finish else []
+                    finish_obs = await self._execute_tools_parallel_async(finish_calls)
+                    all_calls = non_finish + finish_calls
+                    all_obs = pre_obs + finish_obs
+                    self._store_parallel_trajectory(trajectory, idx, all_calls, all_obs)
                     break
 
                 # Execute tools in parallel
                 observations = await self._execute_tools_parallel_async(tool_calls)
-
-                # Store observations as a structured format that includes tool names
-                # This makes it easier for the LLM to understand which observation corresponds to which tool
-                formatted_observations = []
-                for tool_call, observation in zip(tool_calls, observations, strict=True):
-                    formatted_observations.append({
-                        "tool": tool_call.name,
-                        "result": observation
-                    })
-                trajectory[f"observations_{idx}"] = formatted_observations
+                self._store_parallel_trajectory(trajectory, idx, tool_calls, observations)
             else:
                 # Sequential mode: use original signature format
                 trajectory[f"tool_name_{idx}"] = pred.next_tool_name
@@ -287,10 +265,8 @@ class ReAct(Module):
         Returns:
             List of observations in the same order as tool_calls
         """
-        # If parallel execution is disabled, only execute the first tool call
-        if not self.parallel_tool_calls and len(tool_calls) > 1:
-            logger.warning(f"parallel_tool_calls is disabled but {len(tool_calls)} tools were requested - executing only the first one")
-            tool_calls = tool_calls[:1]
+        if not tool_calls:
+            return []
 
         # If there's only one tool call, execute directly without parallel overhead
         if len(tool_calls) == 1:
@@ -300,7 +276,8 @@ class ReAct(Module):
                 return [f"Execution error in {tool_calls[0].name}: {_fmt_exc(err)}"]
 
         # Use ParallelExecutor which handles context propagation automatically
-        executor = ParallelExecutor(num_threads=len(tool_calls), disable_progress_bar=True)
+        # straggler_limit=0 disables retry of slow tasks
+        executor = ParallelExecutor(num_threads=len(tool_calls), disable_progress_bar=True, straggler_limit=0)
 
         def execute_single_tool(tool_call) -> Any:
             try:
@@ -322,10 +299,8 @@ class ReAct(Module):
         Returns:
             List of observations in the same order as tool_calls
         """
-        # If parallel execution is disabled, only execute the first tool call
-        if not self.parallel_tool_calls and len(tool_calls) > 1:
-            logger.warning(f"parallel_tool_calls is disabled but {len(tool_calls)} tools were requested - executing only the first one")
-            tool_calls = tool_calls[:1]
+        if not tool_calls:
+            return []
 
         # If there's only one tool call, execute directly without gather overhead
         if len(tool_calls) == 1:

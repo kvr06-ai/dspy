@@ -1,6 +1,5 @@
 import asyncio
 import re
-import time
 
 import litellm
 import pytest
@@ -378,19 +377,19 @@ async def test_async_error_retry():
 
 def test_parallel_tool_execution_sync():
     """Test that multiple tools can be executed in parallel in sync mode."""
-    # Create tools that track execution order
-    execution_log = []
+    import threading
+
+    # A barrier requires both threads to arrive before either can proceed.
+    # If tools run sequentially the second tool never starts so the first tool
+    # hangs at barrier.wait() and the test raises threading.BrokenBarrierError.
+    barrier = threading.Barrier(2, timeout=5)
 
     def tool1(x: int) -> int:
-        execution_log.append(("tool1_start", x))
-        time.sleep(0.1)  # Simulate work
-        execution_log.append(("tool1_end", x))
+        barrier.wait()
         return x * 2
 
     def tool2(y: int) -> int:
-        execution_log.append(("tool2_start", y))
-        time.sleep(0.1)  # Simulate work
-        execution_log.append(("tool2_end", y))
+        barrier.wait()
         return y * 3
 
     react = dspy.ReAct("input -> output", tools=[tool1, tool2], parallel_tool_calls=True)
@@ -436,19 +435,6 @@ def test_parallel_tool_execution_sync():
     assert observations[1]["tool"] == "tool2"
     assert observations[1]["result"] == 30  # 10 * 3
 
-    # Verify parallel execution improved performance
-    # Note: Timing can vary in different environments, so we mainly check execution order
-    # If sequential, it would take ~0.2s; parallel should be closer to 0.1s (but allow more time for overhead)
-    # assert elapsed_time < 0.25, f"Execution took {elapsed_time}s, expected parallel execution"
-
-    # Check that tools ran concurrently (both start before either ends)
-    assert len(execution_log) >= 2
-    assert execution_log[0][0] in ["tool1_start", "tool2_start"]
-    assert execution_log[1][0] in ["tool1_start", "tool2_start"]
-    # If parallel, both should start before any ends
-    start_count = sum(1 for log in execution_log[:2] if "start" in log[0])
-    assert start_count == 2, "Both tools should start before either ends (indicating parallel execution)"
-
 
 def test_single_tool_execution_backwards_compat():
     """Test that single tool execution still works (backwards compatibility)."""
@@ -480,11 +466,40 @@ def test_single_tool_execution_backwards_compat():
     assert "thought_0" in outputs.trajectory
     assert "tool_name_0" in outputs.trajectory
     assert "observation_0" in outputs.trajectory
+    # Parallel-mode keys must not appear in sequential mode
+    assert "tool_calls_0" not in outputs.trajectory
 
     # Check that single tool call works
     assert outputs.trajectory["tool_name_0"] == "add"
     assert outputs.trajectory["tool_args_0"] == {"x": 3, "y": 4}
     assert outputs.trajectory["observation_0"] == 7
+
+
+def test_mode_mismatch_parallel_does_not_produce_sequential_fields():
+    """Verify parallel mode never produces sequential trajectory keys."""
+    def tool(x: int) -> int:
+        return x * 2
+
+    react = dspy.ReAct("input -> output", tools=[tool], parallel_tool_calls=True)
+    lm = DummyLM(
+        [
+            {
+                "next_thought": "calling tool",
+                "next_tool_calls": [{"name": "tool", "args": {"x": 5}}],
+            },
+            {
+                "next_thought": "done",
+                "next_tool_calls": [{"name": "finish", "args": {}}],
+            },
+            {"reasoning": "done", "output": "result"},
+        ]
+    )
+    dspy.settings.configure(lm=lm)
+    outputs = react(input="test")
+
+    assert "tool_calls_0" in outputs.trajectory
+    # Sequential-mode keys must not appear in parallel mode
+    assert "tool_name_0" not in outputs.trajectory
 
 
 def test_parallel_tool_execution_with_error():
@@ -530,18 +545,26 @@ def test_parallel_tool_execution_with_error():
 @pytest.mark.asyncio
 async def test_parallel_tool_execution_async():
     """Test that multiple tools can be executed in parallel in async mode."""
-    execution_log = []
+    # Both coroutines must be running simultaneously for either to complete.
+    # If executed sequentially the second coroutine never starts so the first
+    # awaits the event forever and asyncio.wait_for raises asyncio.TimeoutError.
+    started = 0
+    all_started = asyncio.Event()
 
     async def async_tool1(x: int) -> int:
-        execution_log.append(("tool1_start", x))
-        await asyncio.sleep(0.1)  # Simulate async work
-        execution_log.append(("tool1_end", x))
+        nonlocal started
+        started += 1
+        if started >= 2:
+            all_started.set()
+        await asyncio.wait_for(all_started.wait(), timeout=5.0)
         return x * 2
 
     async def async_tool2(y: int) -> int:
-        execution_log.append(("tool2_start", y))
-        await asyncio.sleep(0.1)  # Simulate async work
-        execution_log.append(("tool2_end", y))
+        nonlocal started
+        started += 1
+        if started >= 2:
+            all_started.set()
+        await asyncio.wait_for(all_started.wait(), timeout=5.0)
         return y * 3
 
     react = dspy.ReAct("input -> output", tools=[async_tool1, async_tool2], parallel_tool_calls=True)
@@ -582,16 +605,6 @@ async def test_parallel_tool_execution_async():
     assert observations[0]["result"] == 10  # 5 * 2
     assert observations[1]["tool"] == "async_tool2"
     assert observations[1]["result"] == 30  # 10 * 3
-
-    # Verify parallel execution improved performance
-    # Note: Timing can vary, but async parallel should still be faster than sequential
-    # assert elapsed_time < 0.15, f"Execution took {elapsed_time}s, expected parallel execution"
-
-    # Check that async tools ran concurrently
-    assert len(execution_log) == 4
-    # Both should start before either ends (indicating parallel execution)
-    starts = [log for log in execution_log if "start" in log[0]]
-    assert len(starts) == 2
 
 
 @pytest.mark.asyncio
@@ -740,3 +753,47 @@ def test_empty_tool_args():
 
     observation_1 = outputs.trajectory["observation_1"]
     assert observation_1 == "2024-01-01"
+
+
+def test_parallel_finish_with_other_tools():
+    """Test that when finish is called alongside other tools, non-finish tools run first."""
+    results = []
+
+    def tool_a(x: int) -> str:
+        results.append("tool_a")
+        return f"a:{x}"
+
+    react = dspy.ReAct("input -> output", tools=[tool_a], parallel_tool_calls=True)
+
+    lm = DummyLM(
+        [
+            {
+                # LLM requests tool_a and finish in the same turn
+                "next_thought": "Calling tool_a and finishing.",
+                "next_tool_calls": [
+                    {"name": "tool_a", "args": {"x": 1}},
+                    {"name": "finish", "args": {}},
+                ],
+            },
+            {"reasoning": "Done", "output": "complete"},
+        ]
+    )
+    dspy.settings.configure(lm=lm)
+
+    outputs = react(input="test")
+
+    # tool_a should have been executed before finish
+    assert "tool_a" in results
+
+    # Trajectory should contain both tool_a and finish observations
+    tool_calls = outputs.trajectory["tool_calls_0"]
+    assert len(tool_calls) == 2
+    assert tool_calls[0]["name"] == "tool_a"
+    assert tool_calls[1]["name"] == "finish"
+
+    observations = outputs.trajectory["observations_0"]
+    assert len(observations) == 2
+    assert observations[0]["tool"] == "tool_a"
+    assert observations[0]["result"] == "a:1"
+    assert observations[1]["tool"] == "finish"
+    assert observations[1]["result"] == "Completed."
