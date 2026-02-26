@@ -150,6 +150,78 @@ class ReAct(Module):
             for tc, obs in zip(tool_calls, observations, strict=True)
         ]
 
+    def _run_sequential_step(self, pred: Any, trajectory: dict, idx: int) -> bool:
+        """Execute one sequential iteration step (sync) and update trajectory.
+
+        Returns:
+            True if the loop should break (finish tool was called), False otherwise.
+        """
+        trajectory[f"tool_name_{idx}"] = pred.next_tool_name
+        trajectory[f"tool_args_{idx}"] = pred.next_tool_args
+
+        try:
+            observation = self.tools[pred.next_tool_name](**pred.next_tool_args)
+        except Exception as err:
+            observation = f"Execution error in {pred.next_tool_name}: {_fmt_exc(err)}"
+        trajectory[f"observation_{idx}"] = observation
+
+        return pred.next_tool_name == "finish"
+
+    async def _run_sequential_step_async(self, pred: Any, trajectory: dict, idx: int) -> bool:
+        """Execute one sequential iteration step (async) and update trajectory.
+
+        Returns:
+            True if the loop should break (finish tool was called), False otherwise.
+        """
+        trajectory[f"tool_name_{idx}"] = pred.next_tool_name
+        trajectory[f"tool_args_{idx}"] = pred.next_tool_args
+
+        try:
+            observation = await self.tools[pred.next_tool_name].acall(**pred.next_tool_args)
+        except Exception as err:
+            observation = f"Execution error in {pred.next_tool_name}: {_fmt_exc(err)}"
+        trajectory[f"observation_{idx}"] = observation
+
+        return pred.next_tool_name == "finish"
+
+    def _run_parallel_step(self, pred: Any, trajectory: dict, idx: int) -> bool:
+        """Execute one parallel iteration step (sync) and update trajectory.
+
+        Returns:
+            True if the loop should break (finish tool was called), False otherwise.
+        """
+        tool_calls = pred.next_tool_calls.tool_calls
+        non_finish, finish_calls = self._split_finish_tools(tool_calls)
+
+        if finish_calls:
+            pre_obs = self._execute_tools_parallel(non_finish) if non_finish else []
+            finish_obs = self._execute_tools_parallel(finish_calls)
+            self._store_parallel_trajectory(trajectory, idx, non_finish + finish_calls, pre_obs + finish_obs)
+            return True
+
+        observations = self._execute_tools_parallel(tool_calls)
+        self._store_parallel_trajectory(trajectory, idx, tool_calls, observations)
+        return False
+
+    async def _run_parallel_step_async(self, pred: Any, trajectory: dict, idx: int) -> bool:
+        """Execute one parallel iteration step (async) and update trajectory.
+
+        Returns:
+            True if the loop should break (finish tool was called), False otherwise.
+        """
+        tool_calls = pred.next_tool_calls.tool_calls
+        non_finish, finish_calls = self._split_finish_tools(tool_calls)
+
+        if finish_calls:
+            pre_obs = await self._execute_tools_parallel_async(non_finish) if non_finish else []
+            finish_obs = await self._execute_tools_parallel_async(finish_calls)
+            self._store_parallel_trajectory(trajectory, idx, non_finish + finish_calls, pre_obs + finish_obs)
+            return True
+
+        observations = await self._execute_tools_parallel_async(tool_calls)
+        self._store_parallel_trajectory(trajectory, idx, tool_calls, observations)
+        return False
+
     def forward(self, **input_args):
         trajectory = {}
         max_iters = input_args.pop("max_iters", self.max_iters)
@@ -162,43 +234,12 @@ class ReAct(Module):
 
             trajectory[f"thought_{idx}"] = pred.next_thought
 
-            # Handle different signature formats based on parallel_tool_calls
             if self.parallel_tool_calls:
-                tool_calls = pred.next_tool_calls.tool_calls
-                non_finish, finish_calls = self._split_finish_tools(tool_calls)
-
-                if finish_calls:
-                    # Run non-finish tools first, then finish
-                    pre_obs = self._execute_tools_parallel(non_finish) if non_finish else []
-                    finish_obs = self._execute_tools_parallel(finish_calls)
-                    all_calls = non_finish + finish_calls
-                    all_obs = pre_obs + finish_obs
-                    self._store_parallel_trajectory(trajectory, idx, all_calls, all_obs)
+                if self._run_parallel_step(pred, trajectory, idx):
                     break
-
-                # Execute tools in parallel
-                observations = self._execute_tools_parallel(tool_calls)
-                self._store_parallel_trajectory(trajectory, idx, tool_calls, observations)
             else:
-                # Sequential mode: use original signature format
-                trajectory[f"tool_name_{idx}"] = pred.next_tool_name
-                trajectory[f"tool_args_{idx}"] = pred.next_tool_args
-
-                # Check if the tool is "finish"
-                if pred.next_tool_name == "finish":
-                    try:
-                        observation = self.tools[pred.next_tool_name](**pred.next_tool_args)
-                    except Exception as err:
-                        observation = f"Execution error in {pred.next_tool_name}: {_fmt_exc(err)}"
-                    trajectory[f"observation_{idx}"] = observation
+                if self._run_sequential_step(pred, trajectory, idx):
                     break
-
-                # Execute the single tool
-                try:
-                    observation = self.tools[pred.next_tool_name](**pred.next_tool_args)
-                except Exception as err:
-                    observation = f"Execution error in {pred.next_tool_name}: {_fmt_exc(err)}"
-                trajectory[f"observation_{idx}"] = observation
 
         extract = self._call_with_potential_trajectory_truncation(self.extract, trajectory, **input_args)
         return dspy.Prediction(trajectory=trajectory, **extract)
@@ -215,43 +256,12 @@ class ReAct(Module):
 
             trajectory[f"thought_{idx}"] = pred.next_thought
 
-            # Handle different signature formats based on parallel_tool_calls
             if self.parallel_tool_calls:
-                tool_calls = pred.next_tool_calls.tool_calls
-                non_finish, finish_calls = self._split_finish_tools(tool_calls)
-
-                if finish_calls:
-                    # Run non-finish tools first, then finish
-                    pre_obs = await self._execute_tools_parallel_async(non_finish) if non_finish else []
-                    finish_obs = await self._execute_tools_parallel_async(finish_calls)
-                    all_calls = non_finish + finish_calls
-                    all_obs = pre_obs + finish_obs
-                    self._store_parallel_trajectory(trajectory, idx, all_calls, all_obs)
+                if await self._run_parallel_step_async(pred, trajectory, idx):
                     break
-
-                # Execute tools in parallel
-                observations = await self._execute_tools_parallel_async(tool_calls)
-                self._store_parallel_trajectory(trajectory, idx, tool_calls, observations)
             else:
-                # Sequential mode: use original signature format
-                trajectory[f"tool_name_{idx}"] = pred.next_tool_name
-                trajectory[f"tool_args_{idx}"] = pred.next_tool_args
-
-                # Check if the tool is "finish"
-                if pred.next_tool_name == "finish":
-                    try:
-                        observation = await self.tools[pred.next_tool_name].acall(**pred.next_tool_args)
-                    except Exception as err:
-                        observation = f"Execution error in {pred.next_tool_name}: {_fmt_exc(err)}"
-                    trajectory[f"observation_{idx}"] = observation
+                if await self._run_sequential_step_async(pred, trajectory, idx):
                     break
-
-                # Execute the single tool
-                try:
-                    observation = await self.tools[pred.next_tool_name].acall(**pred.next_tool_args)
-                except Exception as err:
-                    observation = f"Execution error in {pred.next_tool_name}: {_fmt_exc(err)}"
-                trajectory[f"observation_{idx}"] = observation
 
         extract = await self._async_call_with_potential_trajectory_truncation(self.extract, trajectory, **input_args)
         return dspy.Prediction(trajectory=trajectory, **extract)
